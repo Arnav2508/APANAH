@@ -437,20 +437,77 @@ async function prepareBillImage(file) {
     }
   }
 
-  // Create high-contrast grayscale canvas for local OCR fallback on handwritten/paper bills
-  const ocrCanvas = document.createElement('canvas');
-  ocrCanvas.width = width;
-  ocrCanvas.height = height;
-  const ocrCtx = ocrCanvas.getContext('2d');
-  ocrCtx.drawImage(canvas, 0, 0);
-  const imgData = ocrCtx.getImageData(0, 0, width, height);
-  const d = imgData.data;
-  for (let i = 0; i < d.length; i += 4) {
-    const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    const contrasted = Math.min(255, Math.max(0, (gray - 128) * 1.45 + 128));
-    d[i] = d[i + 1] = d[i + 2] = contrasted;
+  // Create cropped, upscaled, Otsu-binarized canvas for local OCR fallback on handwritten/paper bills
+  const srcCtx = canvas.getContext('2d');
+  const srcImg = srcCtx.getImageData(0, 0, width, height);
+  const sData = srcImg.data;
+  const hist = new Array(256).fill(0);
+  const grayBuf = new Uint8Array(width * height);
+  for (let i = 0, p = 0; i < sData.length; i += 4, p++) {
+    const g = Math.round(0.299 * sData[i] + 0.587 * sData[i + 1] + 0.114 * sData[i + 2]);
+    grayBuf[p] = g;
+    hist[g]++;
   }
-  ocrCtx.putImageData(imgData, 0, 0);
+
+  // Otsu threshold to cleanly separate pen ink from paper background
+  let totalPixels = width * height;
+  let sumAll = 0;
+  for (let t = 0; t < 256; t++) sumAll += t * hist[t];
+  let sumBg = 0, wBg = 0, maxVar = -1, threshold = 140;
+  for (let t = 0; t < 256; t++) {
+    wBg += hist[t];
+    if (wBg === 0) continue;
+    const wFg = totalPixels - wBg;
+    if (wFg === 0) break;
+    sumBg += t * hist[t];
+    const mBg = sumBg / wBg;
+    const mFg = (sumAll - sumBg) / wFg;
+    const betweenVar = wBg * wFg * (mBg - mFg) * (mBg - mFg);
+    if (betweenVar > maxVar) {
+      maxVar = betweenVar;
+      threshold = t;
+    }
+  }
+  const inkCutoff = Math.min(200, Math.max(85, threshold - 12));
+
+  // Detect ink bounding box so large blank paper margins are trimmed before OCR
+  let minX = width, minY = height, maxX = 0, maxY = 0, inkCount = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (grayBuf[y * width + x] < inkCutoff) {
+        inkCount++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  const hasCrop = inkCount > 25 && maxX > minX && maxY > minY;
+  const pad = 24;
+  const sx = hasCrop ? Math.max(0, minX - pad) : 0;
+  const sy = hasCrop ? Math.max(0, minY - pad) : 0;
+  const sw = hasCrop ? Math.min(width - sx, (maxX - minX) + pad * 2) : width;
+  const sh = hasCrop ? Math.min(height - sy, (maxY - minY) + pad * 2) : height;
+  const upscale = sw < 1000 ? Math.min(2.5, 1200 / sw) : 1;
+
+  const ocrCanvas = document.createElement('canvas');
+  ocrCanvas.width = Math.round(sw * upscale);
+  ocrCanvas.height = Math.round(sh * upscale);
+  const ocrCtx = ocrCanvas.getContext('2d');
+  ocrCtx.fillStyle = '#FFFFFF';
+  ocrCtx.fillRect(0, 0, ocrCanvas.width, ocrCanvas.height);
+  ocrCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, ocrCanvas.width, ocrCanvas.height);
+
+  const ocrImg = ocrCtx.getImageData(0, 0, ocrCanvas.width, ocrCanvas.height);
+  const od = ocrImg.data;
+  for (let i = 0; i < od.length; i += 4) {
+    const g = 0.299 * od[i] + 0.587 * od[i + 1] + 0.114 * od[i + 2];
+    const bw = g < inkCutoff ? 0 : 255;
+    od[i] = od[i + 1] = od[i + 2] = bw;
+  }
+  ocrCtx.putImageData(ocrImg, 0, 0);
 
   return {
     uploadFile,
@@ -785,9 +842,14 @@ function renderExtractedBill(bill) {
     </details>
   ` : '';
 
-  const noteHtml = bill.extractionNote ? `
+  const hasVision = Boolean(state.ocrStatus.geminiConfigured || state.geminiApiKey);
+  const rawNote = bill.extractionMode === 'local_ocr' && !hasVision
+    ? 'Browser OCR is approximate for cursive handwriting. Paste a free Gemini API key under "Handwriting Vision AI settings" for accurate reading, or edit/add items below.'
+    : bill.extractionNote;
+
+  const noteHtml = rawNote ? `
     <div class="p-2.5 border ${bill.extractionMode === 'heuristic_fallback' ? 'border-[#C8511B] bg-[#FDF4EF] text-[#9B2829]' : 'border-[#D8D3C7] bg-[#F7F5F0] text-[#525B6C]'} text-xs">
-      ${escapeHtml(bill.extractionNote)}
+      ${escapeHtml(rawNote)}
     </div>
   ` : '';
 
@@ -828,15 +890,13 @@ function renderExtractedBill(bill) {
         </div>
       </div>
 
-      <!-- Editable Line Items Table -->
+      <!-- Editable Line Items Table (fits cleanly without horizontal scroll) -->
       <div class="overflow-x-auto">
-        <table class="ledger-table">
+        <table class="ledger-table w-full">
           <thead>
             <tr>
-              <th>Item name</th>
-              <th>Match stock SKU</th>
-              <th class="w-20">Qty</th>
-              <th class="w-20">Unit</th>
+              <th>Item &amp; Stock Match</th>
+              <th class="w-36">Qty &amp; Unit</th>
               <th class="w-24">Rate (₹)</th>
               <th class="w-24">Total (₹)</th>
               <th class="w-8"></th>
@@ -844,41 +904,39 @@ function renderExtractedBill(bill) {
           </thead>
           <tbody>
             ${bill.items.length === 0 ? `
-              <tr><td colspan="7" class="text-center text-xs text-[#7D8696] py-4">No items yet. Click "+ Add item manually" below.</td></tr>
+              <tr><td colspan="5" class="text-center text-xs text-[#7D8696] py-4">No items yet. Click "+ Add item manually" below.</td></tr>
             ` : bill.items.map((item, idx) => `
               <tr>
-                <td>
+                <td class="space-y-1">
                   <input type="text" id="bill-item-name-${idx}" list="inventory-names-datalist"
                          value="${escapeHtml(item.name)}" placeholder="Item name"
                          oninput="updateBillItemField(${idx}, 'name', this.value)"
-                         class="w-full min-w-[120px] bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
-                </td>
-                <td>
+                         class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
                   <select onchange="updateBillItemField(${idx}, 'inventoryId', this.value)"
-                          class="w-full min-w-[130px] bg-white border border-[#D8D3C7] px-1.5 py-1 text-xs ${item.inventoryId ? 'text-[#185E39] font-medium' : 'text-[#525B6C]'}">
+                          class="w-full bg-[#F7F5F0] border border-[#D8D3C7] px-1.5 py-0.5 text-[11px] ${item.inventoryId ? 'text-[#185E39] font-medium' : 'text-[#525B6C]'}">
                     ${inventoryOptionsHtml(item.inventoryId)}
                   </select>
                 </td>
                 <td>
-                  <input type="number" step="0.001" min="0" value="${item.quantity}"
-                         oninput="updateBillItemField(${idx}, 'quantity', this.value)"
-                         class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
-                </td>
-                <td>
-                  <select onchange="updateBillItemField(${idx}, 'unit', this.value)"
-                          class="w-20 bg-white border border-[#D8D3C7] px-1.5 py-1 text-xs text-[#141923]">
-                    ${unitList.map(u => `<option value="${u}" ${u === (item.unit || 'kg') ? 'selected' : ''}>${u}</option>`).join('')}
-                  </select>
+                  <div class="flex gap-1">
+                    <input type="number" step="0.001" min="0" value="${item.quantity}"
+                           oninput="updateBillItemField(${idx}, 'quantity', this.value)"
+                           class="w-16 bg-white border border-[#D8D3C7] px-1.5 py-1 text-xs text-[#141923] tabular">
+                    <select onchange="updateBillItemField(${idx}, 'unit', this.value)"
+                            class="w-16 bg-white border border-[#D8D3C7] px-1 py-1 text-xs text-[#141923]">
+                      ${unitList.map(u => `<option value="${u}" ${u === (item.unit || 'kg') ? 'selected' : ''}>${u}</option>`).join('')}
+                    </select>
+                  </div>
                 </td>
                 <td>
                   <input type="number" id="bill-item-rate-${idx}" step="0.01" min="0" value="${item.unitPrice}"
                          oninput="updateBillItemField(${idx}, 'unitPrice', this.value)"
-                         class="w-24 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+                         class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
                 </td>
                 <td>
                   <input type="number" id="bill-item-total-${idx}" step="0.01" min="0" value="${item.total}"
                          oninput="updateBillItemField(${idx}, 'total', this.value)"
-                         class="w-24 bg-white border border-[#D8D3C7] px-2 py-1 text-xs font-semibold text-[#141923] tabular">
+                         class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs font-semibold text-[#141923] tabular">
                 </td>
                 <td class="text-center">
                   <button type="button" onclick="handleRemoveBillItem(${idx})" title="Remove item"

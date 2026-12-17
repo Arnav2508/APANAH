@@ -177,7 +177,22 @@ async function runTests() {
     assert.strictEqual(udidLine.quantity, 0.5, "Should convert 500g to 0.5 kg");
     const doodhLine = parseTextData.data.items.find(i => i.inventoryId === "raw_amul_milk");
     assert.ok(doodhLine, "Should alias-match 'Doodh' to Amul Taaza Milk");
-    console.log("  ✓ Handwritten alias & unit conversion (500g -> 0.5kg) verified.");
+
+    const noisyRes = await fetch(`${baseUrl}/api/bills/parse-text`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rawText: "whet = ge\nUd dol = 585\ncbtery dao = 2 Yo"
+      })
+    });
+    const noisyData = await noisyRes.json();
+    assert.strictEqual(noisyData.success, true);
+    assert.notStrictEqual(noisyData.data.vendorName, "whet = ge", "Noisy OCR line must not become vendor name");
+    assert.strictEqual(noisyData.data.items.length, 2, "Both 'Ud dol = 585' and 'cbtery dao = 2 Yo' should parse");
+    assert.strictEqual(noisyData.data.items[0].inventoryId, "raw_urad_dal", "'Ud dol' should match Urad Dal");
+    assert.strictEqual(noisyData.data.items[1].quantity, 2);
+    assert.strictEqual(noisyData.data.items[1].unit, "kg", "'Yo' OCR unit should normalize to kg");
+    console.log("  ✓ Handwritten alias, noisy OCR cleanup & unit conversion verified.");
 
     // Test 12: Multipart Image Upload to /api/bills/upload
     console.log("[Test 12] Testing multipart image upload to /api/bills/upload...");

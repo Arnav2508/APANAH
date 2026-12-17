@@ -2,7 +2,7 @@ const fs = require('fs');
 const { db } = require('../database');
 
 const ITEM_ALIASES = [
-  { keywords: ['urad', 'udid', 'black gram', 'medu dal'], inventoryId: 'raw_urad_dal' },
+  { keywords: ['urad', 'udid', 'ud dol', 'ud dal', 'urad dal', 'black gram', 'medu dal'], inventoryId: 'raw_urad_dal' },
   { keywords: ['idli rice', 'kolam', 'tandal', 'chawal', 'rice'], inventoryId: 'raw_rice_idli' },
   { keywords: ['sunflower', 'fortune', 'cooking oil', 'tel', 'oil'], inventoryId: 'raw_cooking_oil' },
   { keywords: ['amul milk', 'taaza', 'doodh', 'milk', 'katraj'], inventoryId: 'raw_amul_milk' },
@@ -18,9 +18,35 @@ const ITEM_ALIASES = [
   { keywords: ['thums', 'thumbs up', 'cola', 'cold drink'], inventoryId: 'sku_thums_up' }
 ];
 
+function bigrams(str) {
+  const s = str.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const set = [];
+  for (let i = 0; i < s.length - 1; i++) {
+    set.push(s.slice(i, i + 2));
+  }
+  return set;
+}
+
+function diceSimilarity(a, b) {
+  const bgA = bigrams(a);
+  const bgB = bigrams(b);
+  if (bgA.length === 0 || bgB.length === 0) return 0;
+  const counts = new Map();
+  for (const g of bgA) counts.set(g, (counts.get(g) || 0) + 1);
+  let overlap = 0;
+  for (const g of bgB) {
+    const c = counts.get(g) || 0;
+    if (c > 0) {
+      overlap++;
+      counts.set(g, c - 1);
+    }
+  }
+  return (2 * overlap) / (bgA.length + bgB.length);
+}
+
 function normalizeUnit(rawUnit) {
   const u = String(rawUnit || '').trim().toLowerCase();
-  if (['kg', 'kgs', 'kilogram', 'kilograms', 'kilo'].includes(u)) return 'kg';
+  if (['kg', 'kgs', 'kilogram', 'kilograms', 'kilo', 'yo', 'ky', 'hg', 'kq', 'ks', 'rg'].includes(u)) return 'kg';
   if (['g', 'gm', 'gms', 'gram', 'grams'].includes(u)) return 'g';
   if (['l', 'lt', 'ltr', 'ltrs', 'litre', 'litres', 'liter', 'liters'].includes(u)) return 'litre';
   if (['ml', 'millilitre', 'milliliter'].includes(u)) return 'ml';
@@ -252,12 +278,24 @@ Return strictly valid JSON with this exact structure:
     // Token overlap fallback
     const tokens = clean.split(/[^a-z0-9]+/).filter(t => t.length >= 3);
     if (tokens.length > 0) {
-      return inventory.find(i => {
+      const tokenMatch = inventory.find(i => {
         const invTokens = i.name.toLowerCase().split(/[^a-z0-9]+/);
         return tokens.some(t => invTokens.includes(t));
-      }) || null;
+      });
+      if (tokenMatch) return tokenMatch;
     }
-    return null;
+
+    // Fuzzy similarity fallback for noisy OCR on handwritten words (e.g. "Ud dol" -> "Urad Dal")
+    let bestMatch = null;
+    let bestScore = 0;
+    for (const item of inventory) {
+      const score = diceSimilarity(clean, item.name);
+      if (score > bestScore) {
+        bestScore = score;
+        bestMatch = item;
+      }
+    }
+    return bestScore >= 0.45 ? bestMatch : null;
   }
 
   /**
@@ -278,14 +316,9 @@ Return strictly valid JSON with this exact structure:
         continue;
       }
 
-      // Pattern A: "Item Name ... Qty [Unit] [@ Rate] Total"
-      // Examples:
-      //   "Urad Dal 25 kg 2800"
-      //   "Amul Milk 20L @ 54"
-      //   "Sugar 500g 25"
-      //   "2 kg Potato 60"
+      // Pattern A: "Item Name [=|-|:] Qty [Unit|OCR-Unit] [@ Rate] Total"
       const qtyUnitMatch = line.match(
-        /(\d+(?:\.\d+)?)\s*(kg|kgs|kilogram|g|gm|gms|grams?|l|lt|ltr|ltrs|litres?|liters?|ml|pcs|pc|pieces?|nos?|pkts?|packs?|packets?|btls?|bottles?|doz|dozen)\b/i
+        /(\d+(?:\.\d+)?)\s*(kg|kgs|kilogram|g|gm|gms|grams?|l|lt|ltr|ltrs|litres?|liters?|ml|pcs|pc|pieces?|nos?|pkts?|packs?|packets?|btls?|bottles?|doz|dozen|yo|ky|hg|kq|ks|rg)\b/i
       );
 
       let name = '';
@@ -299,7 +332,7 @@ Return strictly valid JSON with this exact structure:
         unit = normalizeUnit(qtyUnitMatch[2]);
 
         const idx = qtyUnitMatch.index;
-        const before = line.slice(0, idx).replace(/^[\d.)\-\s]+/, '').trim();
+        const before = line.slice(0, idx).replace(/^[\d.)\-\s]+/, '').replace(/[-=—:~]+$/g, '').trim();
         const after = line.slice(idx + qtyUnitMatch[0].length).trim();
 
         // If quantity appeared at start ("2 kg Potato 60"), name is in `after` before numbers
@@ -326,16 +359,20 @@ Return strictly valid JSON with this exact structure:
           unitPrice = quantity > 0 ? parseFloat((total / quantity).toFixed(2)) : total;
         }
       } else {
-        // Fallback: "Item Name 5 250" or "Item Name - 250"
-        const trailingNums = line.match(/^(.*?)\s+(?:rs\.?|₹)?(\d+(?:\.\d+)?)(?:\s+(?:rs\.?|₹)?(\d+(?:\.\d+)?))?\s*$/i);
+        // Fallback: "Item Name = 585" or "Item Name - 250" or "Item Name 5 250"
+        const trailingNums = line.match(/^(.*?)\s*(?:[=—:\-]|\s)\s*(?:rs\.?|₹)?(\d+(?:\.\d+)?)(?:\s+(?:rs\.?|₹)?(\d+(?:\.\d+)?))?\s*$/i);
         if (trailingNums && trailingNums[1].replace(/[^a-zA-Z]/g, '').length >= 2) {
-          name = trailingNums[1].replace(/[-:@]+$/, '').trim();
+          name = trailingNums[1].replace(/[-=—:~@]+$/g, '').trim();
           const n1 = parseFloat(trailingNums[2]);
           const n2 = trailingNums[3] ? parseFloat(trailingNums[3]) : null;
           if (n2 !== null) {
             quantity = n1 || 1;
             total = n2;
             unitPrice = quantity > 0 ? parseFloat((total / quantity).toFixed(2)) : total;
+          } else if (n1 > 0 && n1 <= 25 && !/[₹]|rs/i.test(line)) {
+            // Likely a quantity without unit (e.g. "Urad dal - 5")
+            quantity = n1;
+            unit = 'kg';
           } else {
             quantity = 1;
             total = n1;
@@ -359,13 +396,13 @@ Return strictly valid JSON with this exact structure:
           total: parseFloat((total || (converted.quantity * converted.unitPrice)).toFixed(2)),
           matchedId: match ? match.id : null
         });
-      } else if (!detectedVendor && line.length >= 4 && !/\d{3,}/.test(line)) {
+      } else if (!detectedVendor && /(traders|dairy|mart|store|bakery|kirana|market|agency|enterprises|wholesale|suppliers|coop|foods)/i.test(line)) {
         detectedVendor = line;
       }
     }
 
     const normalized = this.normalizeAndMatchWithInventory({
-      vendorName: detectedVendor || options.vendorName || 'Supplier Bill (Handwritten / Manual)',
+      vendorName: detectedVendor || options.vendorName || 'Supplier Bill (Handwritten)',
       invoiceNumber: options.invoiceNumber || `BILL-${Date.now().toString().slice(-6)}`,
       invoiceDate: options.invoiceDate || new Date().toISOString().split('T')[0],
       taxAmount: 0,
