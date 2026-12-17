@@ -87,6 +87,7 @@ function convertToBaseUnit(quantity, unit, unitPrice, targetUnit) {
 class OCRService {
   constructor() {
     this.apiKey = process.env.GEMINI_API_KEY || null;
+    this.discoveredCache = new Map();
   }
 
   getStatus() {
@@ -131,6 +132,10 @@ class OCRService {
   }
 
   async discoverAvailableModels(apiKey) {
+    const cached = this.discoveredCache.get(apiKey);
+    if (cached && (Date.now() - cached.ts) < 5 * 60 * 1000) {
+      return cached.models;
+    }
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3500);
@@ -142,7 +147,7 @@ class OCRService {
       if (!res.ok) return [];
       const data = await res.json();
       const excluded = /(tts|embedding|imagen|veo|genie|aqa|robotics|audio|live|computer-use)/i;
-      return (data.models || [])
+      const models = (data.models || [])
         .filter(m =>
           Array.isArray(m.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
@@ -151,6 +156,8 @@ class OCRService {
         )
         .map(m => String(m.name).replace(/^models\//, ''))
         .sort((a, b) => this.scoreGeminiModel(b) - this.scoreGeminiModel(a));
+      this.discoveredCache.set(apiKey, { models, ts: Date.now() });
+      return models;
     } catch (e) {
       return [];
     }
@@ -279,22 +286,36 @@ Return strictly valid JSON with this exact structure:
     if (!preferredModel || preferredModel === 'auto') {
       const discovered = await this.discoverAvailableModels(apiKey);
       if (discovered.length > 0) {
-        modelsToTry = [...new Set([...discovered, ...modelsToTry])];
+        modelsToTry = [...new Set([...discovered.slice(0, 4), ...modelsToTry])];
       }
     }
 
     let lastError = null;
-    for (const model of modelsToTry) {
+    for (const model of modelsToTry.slice(0, 6)) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
+      let response;
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal
+        });
+      } catch (fetchErr) {
+        clearTimeout(timer);
+        lastError = new Error(`Gemini (${model}) request failed: ${fetchErr.message}`);
+        continue;
+      }
+      clearTimeout(timer);
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => '');
-        lastError = new Error(`Gemini (${model}) returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`);
+        lastError = new Error(`Gemini (${model}) returned HTTP ${response.status}${errBody ? `: ${errBody.slice(0, 160)}` : ''}`);
+        if (/API_KEY_INVALID|API key not valid/i.test(errBody)) {
+          throw lastError;
+        }
         continue;
       }
 
@@ -306,7 +327,8 @@ Return strictly valid JSON with this exact structure:
       }
 
       const cleaned = text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      const parsed = JSON.parse(cleaned);
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : cleaned);
       parsed._modelUsed = model;
       return parsed;
     }

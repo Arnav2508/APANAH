@@ -152,10 +152,14 @@ function updateOcrEngineBadge() {
   const badge = document.getElementById('ocr-engine-badge');
   const keyInput = document.getElementById('gemini-key-input');
   const keyHelp = document.getElementById('ocr-key-help');
+  const keyDetails = document.getElementById('ocr-key-details');
   if (keyInput && state.geminiApiKey && !keyInput.value) {
     keyInput.value = state.geminiApiKey;
   }
   const hasVision = Boolean(state.ocrStatus.geminiConfigured || state.geminiApiKey);
+  if (keyDetails && !hasVision) {
+    keyDetails.open = true;
+  }
   if (badge) {
     badge.innerText = hasVision ? 'Vision AI active' : 'Local OCR + Manual';
     badge.className = hasVision
@@ -573,11 +577,25 @@ async function handleBillUpload(file) {
     state.uploadedBillPreviewUrl = previewUrl;
     showBillUploadPreview(file, previewUrl);
 
+    // Always pick up any key/model typed into the inputs even if Save wasn't clicked
+    const liveKey = document.getElementById('gemini-key-input')?.value.trim();
+    if (liveKey && liveKey !== state.geminiApiKey) {
+      state.geminiApiKey = liveKey;
+      try { localStorage.setItem('apanah_gemini_key', liveKey); } catch (e) {}
+      updateOcrEngineBadge();
+    }
+    const liveModel = document.getElementById('gemini-model-select')?.value;
+    if (liveModel) {
+      state.geminiModel = liveModel;
+    }
+
     let ocrText = '';
     const hasVisionKey = Boolean(state.ocrStatus.geminiConfigured || state.geminiApiKey);
-    if (!hasVisionKey && ocrDataUrl) {
-      const subEl = document.getElementById('ocr-progress-sub');
-      if (subEl) subEl.innerText = 'Running browser OCR on image (add a Gemini key for best handwriting accuracy)...';
+    const subEl = document.getElementById('ocr-progress-sub');
+    if (hasVisionKey) {
+      if (subEl) subEl.innerText = 'Reading handwriting via Gemini Vision AI (Pro / Gemini 4)...';
+    } else if (ocrDataUrl) {
+      if (subEl) subEl.innerText = 'Running browser OCR on image (paste a Gemini API key for handwriting Vision AI)...';
       try {
         const Tesseract = await loadTesseractJs();
         const result = await Tesseract.recognize(ocrDataUrl, 'eng');
@@ -611,7 +629,11 @@ async function handleBillUpload(file) {
 
     state.activeExtractedBill = data.data;
     renderExtractedBill(data.data);
-    showToast(`Bill loaded: ${data.data.vendorName}`, 'success');
+    if (hasVisionKey && data.data.extractionMode !== 'gemini_vision') {
+      showToast(data.data.extractionNote || 'Gemini Vision could not read bill — check key/model', 'error');
+    } else {
+      showToast(`Bill loaded: ${data.data.vendorName}`, 'success');
+    }
   } catch (err) {
     resetOcrEmptyState('Could not read uploaded bill', `${err.message}. You can still add items manually.`);
     showToast(`Could not read bill: ${err.message}`, 'error');
@@ -1422,6 +1444,19 @@ function setupEventListeners() {
 
   if (state.geminiApiKey) {
     refreshDiscoveredModels(state.geminiApiKey);
+  }
+
+  const keyInputEl = document.getElementById('gemini-key-input');
+  if (keyInputEl) {
+    keyInputEl.addEventListener('input', () => {
+      const val = keyInputEl.value.trim();
+      state.geminiApiKey = val;
+      try {
+        if (val) localStorage.setItem('apanah_gemini_key', val);
+        else localStorage.removeItem('apanah_gemini_key');
+      } catch (e) {}
+      updateOcrEngineBadge();
+    });
   }
 
   document.getElementById('btn-save-gemini-key')?.addEventListener('click', async () => {
