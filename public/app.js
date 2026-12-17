@@ -12,8 +12,22 @@ const state = {
   activeCategory: 'all',
   paymentMode: 'UPI',
   activeExtractedBill: null,
-  dashboardMetrics: null
+  dashboardMetrics: null,
+  uploadedBillFile: null,
+  uploadedBillPreviewUrl: null,
+  ocrStatus: { geminiConfigured: false },
+  geminiApiKey: (typeof localStorage !== 'undefined' && localStorage.getItem('apanah_gemini_key')) || '',
+  listenersBound: false
 };
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 // Subtle audio chime for cashier feedback
 function playChime(success = true) {
@@ -59,12 +73,16 @@ function showToast(message, type = 'success') {
 
 // 1. Initial Data Fetching
 async function initApp() {
+  if (!state.listenersBound) {
+    setupEventListeners();
+    state.listenersBound = true;
+  }
   await Promise.all([
     fetchMenu(),
     fetchInventory(),
-    fetchDashboardMetrics()
+    fetchDashboardMetrics(),
+    fetchOcrStatus()
   ]);
-  setupEventListeners();
   renderPOSMenu();
   renderInventoryTable();
   renderRecipeInspector();
@@ -72,34 +90,41 @@ async function initApp() {
   if (window.lucide) window.lucide.createIcons();
 }
 
+async function fetchJsonChecked(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Server returned HTTP ${res.status} for ${url}`);
+  }
+  return res.json();
+}
+
 async function fetchMenu() {
   try {
-    const res = await fetch('/api/menu');
-    const data = await res.json();
+    const data = await fetchJsonChecked('/api/menu');
     if (data.success) {
       state.menu = data.data;
     }
   } catch (err) {
     console.error("Failed to fetch menu:", err);
+    showToast(`Failed to load menu: ${err.message}`, 'error');
   }
 }
 
 async function fetchInventory() {
   try {
-    const res = await fetch('/api/inventory');
-    const data = await res.json();
+    const data = await fetchJsonChecked('/api/inventory');
     if (data.success) {
       state.inventory = data.data;
     }
   } catch (err) {
     console.error("Failed to fetch inventory:", err);
+    showToast(`Failed to load stock: ${err.message}`, 'error');
   }
 }
 
 async function fetchDashboardMetrics() {
   try {
-    const res = await fetch('/api/analytics/dashboard');
-    const data = await res.json();
+    const data = await fetchJsonChecked('/api/analytics/dashboard');
     if (data.success) {
       state.dashboardMetrics = data.data;
       updateHeaderTicker(data.data);
@@ -107,6 +132,37 @@ async function fetchDashboardMetrics() {
     }
   } catch (err) {
     console.error("Failed to fetch dashboard metrics:", err);
+  }
+}
+
+async function fetchOcrStatus() {
+  try {
+    const data = await fetchJsonChecked('/api/bills/ocr-status');
+    if (data.success && data.data) {
+      state.ocrStatus = data.data;
+    }
+  } catch (err) {
+    // Non-fatal
+  }
+  updateOcrEngineBadge();
+}
+
+function updateOcrEngineBadge() {
+  const badge = document.getElementById('ocr-engine-badge');
+  const keyInput = document.getElementById('gemini-key-input');
+  const keyHelp = document.getElementById('ocr-key-help');
+  if (keyInput && state.geminiApiKey && !keyInput.value) {
+    keyInput.value = state.geminiApiKey;
+  }
+  const hasVision = Boolean(state.ocrStatus.geminiConfigured || state.geminiApiKey);
+  if (badge) {
+    badge.innerText = hasVision ? 'Vision AI active' : 'Local OCR + Manual';
+    badge.className = hasVision
+      ? 'text-[11px] px-1.5 py-0.5 border border-[#185E39] text-[#185E39] bg-[#EEF7F2]'
+      : 'text-[11px] px-1.5 py-0.5 border border-[#D8D3C7] text-[#525B6C] bg-[#F7F5F0]';
+  }
+  if (keyHelp && state.ocrStatus.geminiConfigured) {
+    keyHelp.innerText = 'Server Gemini Vision AI is active for handwritten & printed bills. You can optionally override it with your own key here.';
   }
 }
 
@@ -318,45 +374,232 @@ async function handleCheckout() {
   }
 }
 
-// 3. Multimodal OCR & Zero-Typing Supplier Bill Ingestion
-async function handleBillUpload(file) {
-  const emptyState = document.getElementById('ocr-empty-state');
-  emptyState.innerHTML = `
-    <div class="py-8 space-y-1 text-center">
-      <p class="font-medium text-[#141923]">Reading supplier bill...</p>
-      <p class="text-xs text-[#7D8696]">Extracting line items and matching inventory units.</p>
-    </div>
-  `;
+// 3. Multimodal OCR, Handwriting Recognition & Manual Supplier Bill Ingestion
+let tesseractLoaderPromise = null;
 
-  const formData = new FormData();
-  formData.append('billImage', file);
+function loadTesseractJs() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractLoaderPromise) return tesseractLoaderPromise;
+  tesseractLoaderPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+    script.async = true;
+    script.onload = () => resolve(window.Tesseract);
+    script.onerror = () => reject(new Error('Could not load browser OCR library'));
+    document.head.appendChild(script);
+  });
+  return tesseractLoaderPromise;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function prepareBillImage(file) {
+  if (!file || !file.type || !file.type.startsWith('image/')) {
+    return { uploadFile: file, previewUrl: null, ocrDataUrl: null };
+  }
+
+  const rawDataUrl = await readFileAsDataUrl(file);
+  const img = new Image();
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = reject;
+    img.src = rawDataUrl;
+  });
+
+  // Resize oversized mobile photos to keep payload under Vercel's 4.5MB limit
+  const maxDim = 1600;
+  let { width, height } = img;
+  if (width > maxDim || height > maxDim) {
+    const scale = Math.min(maxDim / width, maxDim / height);
+    width = Math.round(width * scale);
+    height = Math.round(height * scale);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, width, height);
+
+  let uploadFile = file;
+  if (file.size > 1.2 * 1024 * 1024 || width !== img.width) {
+    const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.86));
+    if (blob) {
+      const safeName = (file.name || 'bill.jpg').replace(/\.[^.]+$/, '') + '.jpg';
+      uploadFile = new File([blob], safeName, { type: 'image/jpeg' });
+    }
+  }
+
+  // Create high-contrast grayscale canvas for local OCR fallback on handwritten/paper bills
+  const ocrCanvas = document.createElement('canvas');
+  ocrCanvas.width = width;
+  ocrCanvas.height = height;
+  const ocrCtx = ocrCanvas.getContext('2d');
+  ocrCtx.drawImage(canvas, 0, 0);
+  const imgData = ocrCtx.getImageData(0, 0, width, height);
+  const d = imgData.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const contrasted = Math.min(255, Math.max(0, (gray - 128) * 1.45 + 128));
+    d[i] = d[i + 1] = d[i + 2] = contrasted;
+  }
+  ocrCtx.putImageData(imgData, 0, 0);
+
+  return {
+    uploadFile,
+    previewUrl: rawDataUrl,
+    ocrDataUrl: ocrCanvas.toDataURL('image/png')
+  };
+}
+
+function showBillUploadPreview(file, previewUrl) {
+  const wrap = document.getElementById('bill-upload-preview-wrap');
+  const nameEl = document.getElementById('bill-upload-filename');
+  const imgEl = document.getElementById('bill-upload-preview-img');
+  if (!wrap || !nameEl || !imgEl) return;
+
+  if (previewUrl) {
+    nameEl.innerText = file.name || 'Uploaded bill';
+    imgEl.src = previewUrl;
+    imgEl.classList.remove('hidden');
+    wrap.classList.remove('hidden');
+  } else {
+    nameEl.innerText = file.name || 'Uploaded PDF bill';
+    imgEl.classList.add('hidden');
+    wrap.classList.remove('hidden');
+  }
+}
+
+function resetOcrEmptyState(title = 'No bill selected', subtitle = 'Upload a printed or handwritten bill photo, click a pilot receipt, or enter items manually.') {
+  const emptyState = document.getElementById('ocr-empty-state');
+  const activeCard = document.getElementById('ocr-active-card');
+  if (activeCard) activeCard.classList.add('hidden');
+  if (emptyState) {
+    emptyState.classList.remove('hidden');
+    emptyState.innerHTML = `
+      <div class="py-12 text-center text-[#7D8696] space-y-2 text-xs">
+        <p class="font-medium text-[#141923]">${escapeHtml(title)}</p>
+        <p>${escapeHtml(subtitle)}</p>
+        <div class="pt-2">
+          <button type="button" onclick="startManualBill()" class="btn-secondary text-xs">+ Start manual bill entry</button>
+        </div>
+      </div>
+    `;
+  }
+}
+
+async function handleBillUpload(file) {
+  state.uploadedBillFile = file;
+  const activeCard = document.getElementById('ocr-active-card');
+  const emptyState = document.getElementById('ocr-empty-state');
+  if (activeCard) activeCard.classList.add('hidden');
+  if (emptyState) {
+    emptyState.classList.remove('hidden');
+    emptyState.innerHTML = `
+      <div class="py-8 space-y-1 text-center">
+        <p class="font-medium text-[#141923]">Scanning bill & reading handwriting...</p>
+        <p id="ocr-progress-sub" class="text-xs text-[#7D8696]">Preparing image and extracting line items.</p>
+      </div>
+    `;
+  }
 
   try {
+    const { uploadFile, previewUrl, ocrDataUrl } = await prepareBillImage(file);
+    state.uploadedBillPreviewUrl = previewUrl;
+    showBillUploadPreview(file, previewUrl);
+
+    let ocrText = '';
+    const hasVisionKey = Boolean(state.ocrStatus.geminiConfigured || state.geminiApiKey);
+    if (!hasVisionKey && ocrDataUrl) {
+      const subEl = document.getElementById('ocr-progress-sub');
+      if (subEl) subEl.innerText = 'Running browser OCR on image (add a Gemini key for best handwriting accuracy)...';
+      try {
+        const Tesseract = await loadTesseractJs();
+        const result = await Tesseract.recognize(ocrDataUrl, 'eng');
+        ocrText = result?.data?.text || '';
+      } catch (ocrErr) {
+        console.warn('Browser OCR fallback unavailable:', ocrErr.message);
+      }
+    }
+
+    const formData = new FormData();
+    formData.append('billImage', uploadFile);
+    if (ocrText) formData.append('ocrText', ocrText);
+
+    const headers = {};
+    if (state.geminiApiKey) {
+      headers['x-gemini-key'] = state.geminiApiKey;
+    }
+
     const res = await fetch('/api/bills/upload', {
       method: 'POST',
+      headers,
       body: formData
     });
     const data = await res.json();
-    if (data.success) {
-      state.activeExtractedBill = data.data;
-      renderExtractedBill(data.data);
-      showToast(`Extracted bill: ${data.data.vendorName}`, 'success');
-    } else {
-      showToast(`Could not read bill: ${data.error}`, 'error');
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
     }
+
+    state.activeExtractedBill = data.data;
+    renderExtractedBill(data.data);
+    showToast(`Bill loaded: ${data.data.vendorName}`, 'success');
   } catch (err) {
-    showToast(`Error: ${err.message}`, 'error');
+    resetOcrEmptyState('Could not read uploaded bill', `${err.message}. You can still add items manually.`);
+    showToast(`Could not read bill: ${err.message}`, 'error');
+  }
+}
+
+async function handleParseRawText() {
+  const textarea = document.getElementById('bill-raw-text');
+  const rawText = textarea ? textarea.value.trim() : '';
+  if (!rawText) {
+    showToast('Enter at least one bill line to parse.', 'error');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/bills/parse-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rawText })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    state.activeExtractedBill = data.data;
+    if (!state.activeExtractedBill.items || state.activeExtractedBill.items.length === 0) {
+      state.activeExtractedBill.items = [createBlankBillItem()];
+    }
+    renderExtractedBill(state.activeExtractedBill);
+    showToast(`Parsed ${data.data.items.length} line items`, 'success');
+  } catch (err) {
+    showToast(`Text parse error: ${err.message}`, 'error');
   }
 }
 
 async function handleSampleBill(sampleType) {
+  state.uploadedBillPreviewUrl = null;
+  const activeCard = document.getElementById('ocr-active-card');
   const emptyState = document.getElementById('ocr-empty-state');
-  emptyState.innerHTML = `
-    <div class="py-8 space-y-1 text-center">
-      <p class="font-medium text-[#141923]">Reading sample invoice...</p>
-      <p class="text-xs text-[#7D8696]">Extracting line items and matching inventory units.</p>
-    </div>
-  `;
+  if (activeCard) activeCard.classList.add('hidden');
+  if (emptyState) {
+    emptyState.classList.remove('hidden');
+    emptyState.innerHTML = `
+      <div class="py-8 space-y-1 text-center">
+        <p class="font-medium text-[#141923]">Reading sample invoice...</p>
+        <p class="text-xs text-[#7D8696]">Extracting line items and matching inventory units.</p>
+      </div>
+    `;
+  }
 
   try {
     const res = await fetch('/api/bills/parse-sample', {
@@ -369,11 +612,134 @@ async function handleSampleBill(sampleType) {
       state.activeExtractedBill = data.data;
       renderExtractedBill(data.data);
       showToast(`Parsed: ${data.data.vendorName}`, 'success');
+    } else {
+      throw new Error(data.error || 'Sample parse failed');
     }
   } catch (err) {
+    resetOcrEmptyState('Sample load failed', err.message);
     showToast(`Sample error: ${err.message}`, 'error');
   }
 }
+
+function createBlankBillItem() {
+  return {
+    id: `item_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+    inventoryId: null,
+    matchedInventoryName: '',
+    name: '',
+    quantity: 1,
+    unit: 'kg',
+    unitPrice: 0,
+    total: 0,
+    isMatched: false
+  };
+}
+
+window.startManualBill = function() {
+  state.activeExtractedBill = {
+    id: `bill_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+    vendorName: 'Manual Supplier Entry',
+    invoiceNumber: `MAN-${Date.now().toString().slice(-6)}`,
+    invoiceDate: new Date().toISOString().split('T')[0],
+    subtotal: 0,
+    taxAmount: 0,
+    totalAmount: 0,
+    extractionMode: 'manual',
+    extractionNote: 'Manual bill entry mode. Add items below or pick from existing stock.',
+    status: 'pending_confirmation',
+    items: [createBlankBillItem()]
+  };
+  renderExtractedBill(state.activeExtractedBill);
+};
+
+function recalculateActiveBillTotals() {
+  const bill = state.activeExtractedBill;
+  if (!bill) return;
+
+  const subtotal = bill.items.reduce((sum, item) => sum + (parseFloat(item.total) || 0), 0);
+  const tax = parseFloat(bill.taxAmount) || 0;
+  bill.subtotal = parseFloat(subtotal.toFixed(2));
+  bill.totalAmount = parseFloat((subtotal + tax).toFixed(2));
+
+  const subEl = document.getElementById('bill-subtotal-display');
+  const totalEl = document.getElementById('bill-grandtotal-display');
+  if (subEl) subEl.innerText = `₹${bill.subtotal.toFixed(2)}`;
+  if (totalEl) totalEl.innerText = `₹${bill.totalAmount.toFixed(2)}`;
+}
+
+window.updateBillHeaderField = function(field, value) {
+  if (!state.activeExtractedBill) return;
+  if (field === 'taxAmount') {
+    state.activeExtractedBill.taxAmount = parseFloat(value) || 0;
+    recalculateActiveBillTotals();
+  } else {
+    state.activeExtractedBill[field] = value;
+  }
+};
+
+window.updateBillItemField = function(index, field, value) {
+  const bill = state.activeExtractedBill;
+  if (!bill || !bill.items[index]) return;
+  const item = bill.items[index];
+
+  if (field === 'inventoryId') {
+    const matched = state.inventory.find(i => i.id === value);
+    item.inventoryId = matched ? matched.id : null;
+    item.matchedInventoryName = matched ? matched.name : item.name;
+    item.isMatched = Boolean(matched);
+    if (matched) {
+      if (!item.name) item.name = matched.name;
+      item.unit = matched.unit;
+      if (!item.unitPrice) item.unitPrice = matched.costPerUnit || 0;
+      item.total = parseFloat(((parseFloat(item.quantity) || 0) * (parseFloat(item.unitPrice) || 0)).toFixed(2));
+    }
+    renderExtractedBill(bill);
+    return;
+  }
+
+  if (field === 'name') {
+    item.name = value;
+    const autoMatch = state.inventory.find(i => i.name.toLowerCase() === value.trim().toLowerCase());
+    if (autoMatch) {
+      item.inventoryId = autoMatch.id;
+      item.matchedInventoryName = autoMatch.name;
+      item.isMatched = true;
+    }
+  } else if (field === 'unit') {
+    item.unit = value;
+  } else if (field === 'quantity' || field === 'unitPrice') {
+    item[field] = parseFloat(value) || 0;
+    item.total = parseFloat(((parseFloat(item.quantity) || 0) * (parseFloat(item.unitPrice) || 0)).toFixed(2));
+    const totalInput = document.getElementById(`bill-item-total-${index}`);
+    if (totalInput) totalInput.value = item.total;
+  } else if (field === 'total') {
+    item.total = parseFloat(value) || 0;
+    if ((parseFloat(item.quantity) || 0) > 0) {
+      item.unitPrice = parseFloat((item.total / item.quantity).toFixed(2));
+      const rateInput = document.getElementById(`bill-item-rate-${index}`);
+      if (rateInput) rateInput.value = item.unitPrice;
+    }
+  }
+
+  recalculateActiveBillTotals();
+};
+
+window.handleAddManualBillItem = function() {
+  if (!state.activeExtractedBill) {
+    window.startManualBill();
+    return;
+  }
+  state.activeExtractedBill.items.push(createBlankBillItem());
+  renderExtractedBill(state.activeExtractedBill);
+  const lastIdx = state.activeExtractedBill.items.length - 1;
+  document.getElementById(`bill-item-name-${lastIdx}`)?.focus();
+};
+
+window.handleRemoveBillItem = function(index) {
+  if (!state.activeExtractedBill) return;
+  state.activeExtractedBill.items.splice(index, 1);
+  renderExtractedBill(state.activeExtractedBill);
+};
 
 function renderExtractedBill(bill) {
   const emptyState = document.getElementById('ocr-empty-state');
@@ -382,54 +748,167 @@ function renderExtractedBill(bill) {
   emptyState.classList.add('hidden');
   activeCard.classList.remove('hidden');
 
+  const inventoryOptionsHtml = (selectedId) => {
+    const base = `<option value="">+ Create new stock item</option>`;
+    return base + state.inventory.map(inv =>
+      `<option value="${escapeHtml(inv.id)}" ${inv.id === selectedId ? 'selected' : ''}>${escapeHtml(inv.name)} (${escapeHtml(inv.unit)})</option>`
+    ).join('');
+  };
+
+  const datalistHtml = `
+    <datalist id="inventory-names-datalist">
+      ${state.inventory.map(inv => `<option value="${escapeHtml(inv.name)}">`).join('')}
+    </datalist>
+  `;
+
+  const modeBadge = bill.extractionMode === 'gemini_vision'
+    ? `<span class="text-[11px] px-2 py-0.5 border border-[#185E39] text-[#185E39] bg-[#EEF7F2]">${bill.isHandwritten ? 'Gemini Vision · Handwritten' : 'Gemini Vision AI'}</span>`
+    : bill.extractionMode === 'local_ocr'
+    ? `<span class="text-[11px] px-2 py-0.5 border border-[#D8D3C7] text-[#525B6C] bg-[#F7F5F0]">Local OCR</span>`
+    : bill.extractionMode === 'manual'
+    ? `<span class="text-[11px] px-2 py-0.5 border border-[#D8D3C7] text-[#141923] bg-[#F7F5F0]">Manual entry</span>`
+    : bill.extractionMode === 'heuristic_fallback'
+    ? `<span class="text-[11px] px-2 py-0.5 border border-[#C8511B] text-[#C8511B] bg-[#FDF4EF]">Draft fallback · Review required</span>`
+    : '';
+
+  const previewHtml = state.uploadedBillPreviewUrl ? `
+    <details class="border border-[#D8D3C7] bg-[#F7F5F0] p-2 text-xs">
+      <summary class="cursor-pointer font-medium text-[#141923] select-none">View uploaded bill photo while editing</summary>
+      <img src="${state.uploadedBillPreviewUrl}" alt="Uploaded bill" class="mt-2 max-h-72 w-full object-contain border border-[#D8D3C7] bg-white">
+    </details>
+  ` : '';
+
+  const transcriptHtml = bill.rawTranscription ? `
+    <details class="border border-[#ECE9E1] bg-[#F7F5F0] p-2 text-xs">
+      <summary class="cursor-pointer text-[#525B6C] select-none">Raw handwriting / OCR transcript</summary>
+      <pre class="mt-1.5 whitespace-pre-wrap text-[11px] text-[#141923] font-mono">${escapeHtml(bill.rawTranscription)}</pre>
+    </details>
+  ` : '';
+
+  const noteHtml = bill.extractionNote ? `
+    <div class="p-2.5 border ${bill.extractionMode === 'heuristic_fallback' ? 'border-[#C8511B] bg-[#FDF4EF] text-[#9B2829]' : 'border-[#D8D3C7] bg-[#F7F5F0] text-[#525B6C]'} text-xs">
+      ${escapeHtml(bill.extractionNote)}
+    </div>
+  ` : '';
+
+  const unitList = ['kg', 'g', 'litre', 'ml', 'pcs', 'pack', 'bottle'];
+
   activeCard.innerHTML = `
     <div class="space-y-4">
-      
-      <!-- Vendor Metadata -->
-      <div class="flex flex-wrap items-baseline justify-between pb-3 border-b border-[#D8D3C7] gap-2">
-        <div>
-          <h3 class="font-serif text-lg font-bold text-[#141923]">${bill.vendorName}</h3>
-          <p class="text-xs text-[#525B6C]">Invoice: ${bill.invoiceNumber} · Date: ${bill.invoiceDate}</p>
+      ${datalistHtml}
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#D8D3C7]">
+        <div class="flex items-center gap-2">
+          <h3 class="font-serif text-lg font-bold text-[#141923]">Review & edit bill</h3>
+          ${modeBadge}
         </div>
         <div class="text-right">
-          <span class="text-xs text-[#7D8696] block">Total</span>
-          <span class="font-serif text-xl font-bold text-[#141923] tabular">₹${bill.totalAmount.toFixed(2)}</span>
+          <span class="text-xs text-[#7D8696] block">Grand total</span>
+          <span id="bill-grandtotal-display" class="font-serif text-xl font-bold text-[#141923] tabular">₹${(bill.totalAmount || 0).toFixed(2)}</span>
         </div>
       </div>
 
-      <!-- Line Items Table -->
+      ${noteHtml}
+      ${previewHtml}
+      ${transcriptHtml}
+
+      <!-- Editable Vendor Metadata -->
+      <div class="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+        <div class="sm:col-span-2">
+          <label class="block text-[11px] text-[#525B6C] mb-0.5">Supplier / Vendor</label>
+          <input type="text" value="${escapeHtml(bill.vendorName)}" oninput="updateBillHeaderField('vendorName', this.value)" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+        </div>
+        <div>
+          <label class="block text-[11px] text-[#525B6C] mb-0.5">Bill / Invoice No.</label>
+          <input type="text" value="${escapeHtml(bill.invoiceNumber)}" oninput="updateBillHeaderField('invoiceNumber', this.value)" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+        </div>
+        <div>
+          <label class="block text-[11px] text-[#525B6C] mb-0.5">Bill Date</label>
+          <input type="date" value="${escapeHtml(bill.invoiceDate)}" onchange="updateBillHeaderField('invoiceDate', this.value)" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+        </div>
+      </div>
+
+      <!-- Editable Line Items Table -->
       <div class="overflow-x-auto">
         <table class="ledger-table">
           <thead>
             <tr>
-              <th>Extracted item</th>
-              <th>Matched SKU</th>
-              <th>Quantity</th>
-              <th>Rate</th>
-              <th>Total</th>
+              <th>Item name</th>
+              <th>Match stock SKU</th>
+              <th class="w-20">Qty</th>
+              <th class="w-20">Unit</th>
+              <th class="w-24">Rate (₹)</th>
+              <th class="w-24">Total (₹)</th>
+              <th class="w-8"></th>
             </tr>
           </thead>
           <tbody>
-            ${bill.items.map(item => `
+            ${bill.items.length === 0 ? `
+              <tr><td colspan="7" class="text-center text-xs text-[#7D8696] py-4">No items yet. Click "+ Add item manually" below.</td></tr>
+            ` : bill.items.map((item, idx) => `
               <tr>
-                <td class="font-medium text-[#141923]">${item.name}</td>
                 <td>
-                  <span class="text-xs ${item.isMatched ? 'text-[#185E39] font-medium' : 'text-[#525B6C]'}">
-                    ${item.matchedInventoryName || 'New item'}
-                  </span>
+                  <input type="text" id="bill-item-name-${idx}" list="inventory-names-datalist"
+                         value="${escapeHtml(item.name)}" placeholder="Item name"
+                         oninput="updateBillItemField(${idx}, 'name', this.value)"
+                         class="w-full min-w-[120px] bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
                 </td>
-                <td class="tabular">${item.quantity} ${item.unit}</td>
-                <td class="tabular">₹${item.unitPrice}</td>
-                <td class="tabular font-semibold text-[#141923]">₹${item.total}</td>
+                <td>
+                  <select onchange="updateBillItemField(${idx}, 'inventoryId', this.value)"
+                          class="w-full min-w-[130px] bg-white border border-[#D8D3C7] px-1.5 py-1 text-xs ${item.inventoryId ? 'text-[#185E39] font-medium' : 'text-[#525B6C]'}">
+                    ${inventoryOptionsHtml(item.inventoryId)}
+                  </select>
+                </td>
+                <td>
+                  <input type="number" step="0.001" min="0" value="${item.quantity}"
+                         oninput="updateBillItemField(${idx}, 'quantity', this.value)"
+                         class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+                </td>
+                <td>
+                  <select onchange="updateBillItemField(${idx}, 'unit', this.value)"
+                          class="w-20 bg-white border border-[#D8D3C7] px-1.5 py-1 text-xs text-[#141923]">
+                    ${unitList.map(u => `<option value="${u}" ${u === (item.unit || 'kg') ? 'selected' : ''}>${u}</option>`).join('')}
+                  </select>
+                </td>
+                <td>
+                  <input type="number" id="bill-item-rate-${idx}" step="0.01" min="0" value="${item.unitPrice}"
+                         oninput="updateBillItemField(${idx}, 'unitPrice', this.value)"
+                         class="w-24 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+                </td>
+                <td>
+                  <input type="number" id="bill-item-total-${idx}" step="0.01" min="0" value="${item.total}"
+                         oninput="updateBillItemField(${idx}, 'total', this.value)"
+                         class="w-24 bg-white border border-[#D8D3C7] px-2 py-1 text-xs font-semibold text-[#141923] tabular">
+                </td>
+                <td class="text-center">
+                  <button type="button" onclick="handleRemoveBillItem(${idx})" title="Remove item"
+                          class="text-xs text-[#9B2829] hover:underline px-1.5 py-0.5">×</button>
+                </td>
               </tr>
             `).join('')}
           </tbody>
         </table>
       </div>
 
+      <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+        <button type="button" onclick="handleAddManualBillItem()" class="btn-secondary text-xs py-1.5 px-3">
+          + Add item manually
+        </button>
+
+        <div class="flex items-center gap-4">
+          <span class="text-[#525B6C]">Subtotal: <strong id="bill-subtotal-display" class="text-[#141923] tabular">₹${(bill.subtotal || 0).toFixed(2)}</strong></span>
+          <label class="inline-flex items-center gap-1.5 text-[#525B6C]">
+            <span>Tax/GST ₹:</span>
+            <input type="number" step="0.01" min="0" value="${bill.taxAmount || 0}"
+                   oninput="updateBillHeaderField('taxAmount', this.value)"
+                   class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+          </label>
+        </div>
+      </div>
+
       <!-- Single Action Focal Point -->
-      <div class="pt-3 border-t border-[#D8D3C7] flex items-center justify-between">
-        <span class="text-xs text-[#525B6C]">Confirming updates your stock balances immediately.</span>
+      <div class="pt-3 border-t border-[#D8D3C7] flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs text-[#525B6C]">Confirming adds quantities and updates weighted unit costs immediately.</span>
         <button id="btn-confirm-bill" onclick="handleConfirmBill()" class="btn-primary text-xs py-2 px-4">
           Confirm and add to stock
         </button>
@@ -441,6 +920,12 @@ function renderExtractedBill(bill) {
 
 window.handleConfirmBill = async function() {
   if (!state.activeExtractedBill) return;
+  const validItems = (state.activeExtractedBill.items || []).filter(i => i.name && i.name.trim() && parseFloat(i.quantity) > 0);
+  if (validItems.length === 0) {
+    showToast('Add at least one item with a name and quantity > 0.', 'error');
+    return;
+  }
+
   const btn = document.getElementById('btn-confirm-bill');
   if (btn) {
     btn.disabled = true;
@@ -448,38 +933,34 @@ window.handleConfirmBill = async function() {
   }
 
   try {
+    const payload = { ...state.activeExtractedBill, items: validItems };
     const res = await fetch('/api/bills/confirm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(state.activeExtractedBill)
+      body: JSON.stringify(payload)
     });
     const data = await res.json();
-    if (data.success) {
-      playChime(true);
-      showToast(`Stock updated with ${data.data.items.length} items from ${data.data.vendorName}`, 'success');
-      state.activeExtractedBill = null;
-      
-      document.getElementById('ocr-active-card')?.classList.add('hidden');
-      const emptyState = document.getElementById('ocr-empty-state');
-      if (emptyState) {
-        emptyState.classList.remove('hidden');
-        emptyState.innerHTML = `
-          <div class="py-8 space-y-1 text-center">
-            <p class="font-medium text-[#185E39]">Bill added to stock.</p>
-            <p class="text-xs text-[#525B6C]">Upload another bill or check updated balances in Stock & Recipes.</p>
-          </div>
-        `;
-      }
-
-      await Promise.all([
-        fetchInventory(),
-        fetchDashboardMetrics()
-      ]);
-      renderInventoryTable();
-      renderWeeklyAuditTable();
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
     }
+    playChime(true);
+    showToast(`Stock updated with ${data.data.committedItems.length} items from ${data.data.vendorName}`, 'success');
+    state.activeExtractedBill = null;
+    state.uploadedBillPreviewUrl = null;
+    resetOcrEmptyState('Bill added to stock.', 'Upload another bill, click a pilot receipt, or enter items manually.');
+
+    await Promise.all([
+      fetchInventory(),
+      fetchDashboardMetrics()
+    ]);
+    renderInventoryTable();
+    renderWeeklyAuditTable();
   } catch (err) {
     showToast(`Failed: ${err.message}`, 'error');
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = "Confirm and add to stock";
+    }
   }
 };
 
@@ -814,7 +1295,117 @@ function setupEventListeners() {
     dropzone.addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', (e) => {
       if (e.target.files && e.target.files[0]) {
-        handleBillUpload(e.target.files[0]);
+        const picked = e.target.files[0];
+        fileInput.value = '';
+        handleBillUpload(picked);
+      }
+    });
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('border-[#141923]', 'bg-[#F0EDE5]');
+    });
+    dropzone.addEventListener('dragleave', () => {
+      dropzone.classList.remove('border-[#141923]', 'bg-[#F0EDE5]');
+    });
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('border-[#141923]', 'bg-[#F0EDE5]');
+      const dropped = e.dataTransfer?.files?.[0];
+      if (dropped) handleBillUpload(dropped);
+    });
+  }
+
+  document.getElementById('btn-rescan-uploaded')?.addEventListener('click', () => {
+    if (state.uploadedBillFile) {
+      handleBillUpload(state.uploadedBillFile);
+    }
+  });
+
+  document.getElementById('btn-manual-bill')?.addEventListener('click', () => {
+    window.startManualBill();
+  });
+
+  document.getElementById('btn-parse-raw-text')?.addEventListener('click', () => {
+    handleParseRawText();
+  });
+
+  document.getElementById('btn-save-gemini-key')?.addEventListener('click', () => {
+    const keyInput = document.getElementById('gemini-key-input');
+    const val = keyInput ? keyInput.value.trim() : '';
+    state.geminiApiKey = val;
+    try {
+      if (val) localStorage.setItem('apanah_gemini_key', val);
+      else localStorage.removeItem('apanah_gemini_key');
+    } catch (e) {}
+    updateOcrEngineBadge();
+    showToast(val ? 'Gemini Vision key saved in browser' : 'Gemini Vision key cleared', 'success');
+  });
+
+  // Manual Stock Item Form (View 4: Stock & Recipes)
+  const toggleManualStockBtn = document.getElementById('btn-toggle-manual-stock');
+  const cancelManualStockBtn = document.getElementById('btn-cancel-manual-stock');
+  const manualStockForm = document.getElementById('manual-stock-form');
+  const addToPosCheck = document.getElementById('manual-item-add-pos');
+  const sellWrap = document.getElementById('manual-item-sell-wrap');
+
+  if (toggleManualStockBtn && manualStockForm) {
+    toggleManualStockBtn.addEventListener('click', () => {
+      manualStockForm.classList.toggle('hidden');
+    });
+  }
+  if (cancelManualStockBtn && manualStockForm) {
+    cancelManualStockBtn.addEventListener('click', () => {
+      manualStockForm.classList.add('hidden');
+    });
+  }
+  if (addToPosCheck && sellWrap) {
+    addToPosCheck.addEventListener('change', () => {
+      sellWrap.classList.toggle('hidden', !addToPosCheck.checked);
+    });
+  }
+  if (manualStockForm) {
+    manualStockForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {
+        name: document.getElementById('manual-item-name')?.value.trim(),
+        category: document.getElementById('manual-item-category')?.value.trim() || 'General Stock',
+        currentStock: parseFloat(document.getElementById('manual-item-stock')?.value) || 0,
+        unit: document.getElementById('manual-item-unit')?.value || 'kg',
+        costPerUnit: parseFloat(document.getElementById('manual-item-cost')?.value) || 0,
+        minThreshold: parseFloat(document.getElementById('manual-item-min')?.value) || 0,
+        type: document.getElementById('manual-item-type')?.value || 'raw_material',
+        supplier: document.getElementById('manual-item-supplier')?.value.trim() || 'Manual Entry',
+        addToPosMenu: Boolean(addToPosCheck?.checked),
+        sellingPrice: addToPosCheck?.checked ? (parseFloat(document.getElementById('manual-item-sell-price')?.value) || 0) : undefined
+      };
+
+      try {
+        const res = await fetch('/api/inventory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        playChime(true);
+        showToast(`Added "${payload.name}" to stock`, 'success');
+        manualStockForm.reset();
+        manualStockForm.classList.add('hidden');
+        if (sellWrap) sellWrap.classList.add('hidden');
+
+        await Promise.all([
+          fetchMenu(),
+          fetchInventory(),
+          fetchDashboardMetrics()
+        ]);
+        renderPOSMenu();
+        renderInventoryTable();
+        renderRecipeInspector();
+        renderWeeklyAuditTable();
+      } catch (err) {
+        showToast(`Could not save item: ${err.message}`, 'error');
       }
     });
   }

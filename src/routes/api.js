@@ -1,7 +1,5 @@
 const express = require('express');
 const multer = require('multer');
-const path = require('path');
-const fs = require('fs');
 const { db } = require('../database');
 const { ocrService } = require('../services/ocrService');
 const { bomService } = require('../services/bomService');
@@ -11,23 +9,18 @@ const { exportService } = require('../services/exportService');
 
 const router = express.Router();
 
-// Configure Multer storage for invoice uploads
-const isVercel = process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME;
-const UPLOADS_DIR = isVercel ? path.join('/tmp', 'uploads') : path.join(__dirname, '..', '..', 'uploads');
-if (!fs.existsSync(UPLOADS_DIR)) {
-  try {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  } catch (e) {}
-}
-
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname) || '.jpg';
-    cb(null, `bill_${Date.now()}_${Math.random().toString(36).substring(2, 7)}${ext}`);
+// Configure Multer in-memory storage (safe & fast on both local and Vercel serverless)
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const allowed = !file.mimetype || file.mimetype.startsWith('image/') || file.mimetype === 'application/pdf';
+    if (!allowed) {
+      return cb(new Error('Only image files (JPG, PNG, WEBP) or PDF bills are supported.'));
+    }
+    cb(null, true);
   }
 });
-const upload = multer({ storage, limits: { fileSize: 10 * 1024 * 1024 } }); // 10MB limit
 
 // Health Check
 router.get('/health', (req, res) => {
@@ -49,8 +42,48 @@ router.get('/inventory', (req, res) => {
 
 router.post('/inventory', (req, res) => {
   try {
-    const updated = db.addOrUpdateInventoryItem(req.body);
-    res.json({ success: true, data: updated });
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Item name is required.' });
+    }
+
+    const currentStock = parseFloat(body.currentStock);
+    const costPerUnit = parseFloat(body.costPerUnit);
+    const minThreshold = parseFloat(body.minThreshold);
+    const sellingPrice = body.sellingPrice !== undefined && body.sellingPrice !== '' ? parseFloat(body.sellingPrice) : undefined;
+
+    const itemPayload = {
+      id: body.id || undefined,
+      name,
+      category: String(body.category || 'General Stock').trim(),
+      type: body.type === 'retail_sku' ? 'retail_sku' : 'raw_material',
+      currentStock: Number.isFinite(currentStock) && currentStock >= 0 ? currentStock : 0,
+      unit: String(body.unit || 'kg').trim().toLowerCase(),
+      costPerUnit: Number.isFinite(costPerUnit) && costPerUnit >= 0 ? costPerUnit : 0,
+      minThreshold: Number.isFinite(minThreshold) && minThreshold >= 0 ? minThreshold : 0,
+      supplier: String(body.supplier || 'Manual Entry').trim()
+    };
+
+    if (Number.isFinite(sellingPrice) && sellingPrice >= 0) {
+      itemPayload.sellingPrice = sellingPrice;
+    }
+
+    const updated = db.addOrUpdateInventoryItem(itemPayload);
+    const savedItem = updated.find(i => i.name.toLowerCase() === name.toLowerCase());
+
+    if (body.addToPosMenu && savedItem && Number.isFinite(sellingPrice) && sellingPrice > 0) {
+      db.addOrUpdateMenuItem({
+        id: `menu_${savedItem.id}`,
+        name: savedItem.name,
+        category: savedItem.type === 'retail_sku' ? 'Packaged Retail' : (savedItem.category || 'Snacks & Meals'),
+        price: sellingPrice,
+        description: body.description || 'Added manually from stock ledger',
+        recipe: [{ materialId: savedItem.id, quantity: 1.0, unit: savedItem.unit }]
+      });
+    }
+
+    res.json({ success: true, data: updated, item: savedItem });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
   }
@@ -98,19 +131,54 @@ router.post('/pos/simulate', (req, res) => {
 });
 
 // 4. Zero-Typing Bill OCR & Ingestion
-router.post('/bills/upload', upload.single('billImage'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: "No bill image uploaded." });
+router.get('/bills/ocr-status', (req, res) => {
+  res.json({
+    success: true,
+    data: ocrService.getStatus()
+  });
+});
+
+router.post('/bills/upload', (req, res) => {
+  upload.single('billImage')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ success: false, error: uploadErr.message });
     }
-    const parsedInvoice = await ocrService.parseInvoiceImage(req.file);
+    try {
+      if (!req.file) {
+        return res.status(400).json({ success: false, error: "No bill image uploaded." });
+      }
+      const apiKey = req.headers['x-gemini-key'] || req.body?.apiKey || null;
+      const ocrText = req.body?.ocrText || '';
+      const parsedInvoice = await ocrService.parseInvoiceImage(req.file, { apiKey, ocrText });
+      res.json({
+        success: true,
+        message: "Supplier bill parsed.",
+        data: parsedInvoice
+      });
+    } catch (err) {
+      console.error("[API] Bill parsing failed:", err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+});
+
+// Parse raw OCR text or manually pasted handwritten bill lines
+router.post('/bills/parse-text', (req, res) => {
+  try {
+    const { rawText, vendorName, invoiceDate } = req.body || {};
+    if (!rawText || !String(rawText).trim()) {
+      return res.status(400).json({ success: false, error: "Please enter bill text or line items to parse." });
+    }
+    const parsedInvoice = ocrService.parseBillText(rawText, {
+      vendorName,
+      invoiceDate,
+      extractionMode: 'text_parser'
+    });
     res.json({
       success: true,
-      message: "Supplier bill parsed via Multimodal Document AI.",
       data: parsedInvoice
     });
   } catch (err) {
-    console.error("[API] Bill parsing failed:", err);
     res.status(500).json({ success: false, error: err.message });
   }
 });

@@ -155,8 +155,76 @@ async function runTests() {
     assert.ok(vyaparCsv.includes("Invoice No,Party Name"), "Vyapar CSV must contain proper headers");
     console.log("  ✓ Vyapar Sales CSV verified.");
 
+    // Test 11: OCR Status & Handwritten/Raw Text Bill Parsing
+    console.log("[Test 11] Testing OCR status & handwritten bill line parsing...");
+    const ocrStatusRes = await fetch(`${baseUrl}/api/bills/ocr-status`);
+    const ocrStatusData = await ocrStatusRes.json();
+    assert.strictEqual(ocrStatusData.success, true);
+    assert.ok(Array.isArray(ocrStatusData.data.models), "OCR status must return candidate Gemini models");
+
+    const parseTextRes = await fetch(`${baseUrl}/api/bills/parse-text`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rawText: "Udid dal 500g 60\nDoodh 2L @ 54\nBesan Flour 5 kg 400"
+      })
+    });
+    const parseTextData = await parseTextRes.json();
+    assert.strictEqual(parseTextData.success, true);
+    assert.strictEqual(parseTextData.data.items.length, 3, "Should parse all 3 handwritten lines");
+    const udidLine = parseTextData.data.items.find(i => i.inventoryId === "raw_urad_dal");
+    assert.ok(udidLine, "Should alias-match 'Udid dal' to Urad Dal");
+    assert.strictEqual(udidLine.quantity, 0.5, "Should convert 500g to 0.5 kg");
+    const doodhLine = parseTextData.data.items.find(i => i.inventoryId === "raw_amul_milk");
+    assert.ok(doodhLine, "Should alias-match 'Doodh' to Amul Taaza Milk");
+    console.log("  ✓ Handwritten alias & unit conversion (500g -> 0.5kg) verified.");
+
+    // Test 12: Multipart Image Upload to /api/bills/upload
+    console.log("[Test 12] Testing multipart image upload to /api/bills/upload...");
+    const form = new FormData();
+    const fakePng = new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" });
+    form.append("billImage", fakePng, "handwritten_slip.png");
+    form.append("ocrText", "Sakhar 4 kg 170");
+    const uploadRes = await fetch(`${baseUrl}/api/bills/upload`, {
+      method: "POST",
+      body: form
+    });
+    const uploadData = await uploadRes.json();
+    assert.strictEqual(uploadData.success, true);
+    assert.strictEqual(uploadData.data.extractionMode, "local_ocr");
+    assert.strictEqual(uploadData.data.items[0].inventoryId, "raw_sugar");
+    console.log("  ✓ Multipart bill upload with OCR text fallback verified.");
+
+    // Test 13: Manual Stock Item Creation (+ optional POS menu entry)
+    console.log("[Test 13] Testing manual inventory item creation...");
+    const manualInvRes = await fetch(`${baseUrl}/api/inventory`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Sabudana Vada Pack",
+        category: "Snacks & Meals",
+        type: "retail_sku",
+        currentStock: 12,
+        unit: "pack",
+        costPerUnit: 25,
+        minThreshold: 3,
+        addToPosMenu: true,
+        sellingPrice: 40
+      })
+    });
+    const manualInvData = await manualInvRes.json();
+    assert.strictEqual(manualInvData.success, true);
+    assert.strictEqual(manualInvData.item.currentStock, 12);
+    const updatedMenuRes = await fetch(`${baseUrl}/api/menu`);
+    const updatedMenuData = await updatedMenuRes.json();
+    assert.ok(updatedMenuData.data.some(m => m.name === "Sabudana Vada Pack"), "Manual item should appear in POS menu");
+    console.log("  ✓ Manual stock & POS menu item creation verified.");
+
+    // Reset back to clean default state after test mutations
+    await fetch(`${baseUrl}/api/seed/reset`, { method: "POST" });
+
     console.log("\n=================================================");
-    console.log("  ALL 10 VERIFICATION SUITES PASSED FLAWLESSLY!   ");
+    console.log("  ALL 13 VERIFICATION SUITES PASSED FLAWLESSLY!   ");
     console.log("=================================================");
 
   } catch (err) {

@@ -176,30 +176,75 @@
     </section>
 
     <!-- ======================================================== -->
-    <!-- VIEW 2: SUPPLIER BILLS (ZERO-TYPING INGESTION)           -->
+    <!-- VIEW 2: SUPPLIER BILLS (UPLOAD, HANDWRITING OCR & MANUAL) -->
     <!-- ======================================================== -->
     <section id="view-ocr" class="view-panel hidden space-y-4">
       
-      <div>
-        <h2 class="font-serif text-xl font-bold text-[#141923]">Supplier bill intake</h2>
-        <p class="text-xs text-[#525B6C] mt-0.5">
-          Photograph or upload a supplier invoice. Line items and rates are extracted and matched to your stock ledger.
-        </p>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="font-serif text-xl font-bold text-[#141923]">Supplier bill intake</h2>
+          <p class="text-xs text-[#525B6C] mt-0.5">
+            Upload printed or handwritten bills, paste line notes, or enter items manually to update your stock ledger.
+          </p>
+        </div>
+        <button type="button" id="btn-manual-bill" class="btn-secondary text-xs">
+          + Enter bill manually
+        </button>
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         
-        <!-- Left: Upload or Select Sample (4 cols) -->
+        <!-- Left: Upload, Handwriting AI, Quick Text, or Sample (4 cols) -->
         <div class="lg:col-span-4 space-y-3">
           <div class="ledger-panel p-4 space-y-3">
             
-            <h3 class="text-xs font-semibold text-[#141923]">Upload bill file</h3>
-
-            <div id="dropzone-area" class="border border-dashed border-[#D8D3C7] hover:border-[#141923] p-4 text-center cursor-pointer bg-[#F7F5F0]">
-              <input type="file" id="bill-file-input" accept="image/*" class="hidden">
-              <p class="text-xs font-medium text-[#141923]">Choose file or take picture</p>
-              <p class="text-[11px] text-[#7D8696] mt-0.5">JPG, PNG up to 10MB</p>
+            <div class="flex items-center justify-between">
+              <h3 class="text-xs font-semibold text-[#141923]">Upload printed or handwritten bill</h3>
+              <span id="ocr-engine-badge" class="text-[11px] px-1.5 py-0.5 border border-[#D8D3C7] text-[#525B6C] bg-[#F7F5F0]">Checking AI...</span>
             </div>
+
+            <div id="dropzone-area" class="border border-dashed border-[#D8D3C7] hover:border-[#141923] p-4 text-center cursor-pointer bg-[#F7F5F0] transition">
+              <input type="file" id="bill-file-input" accept="image/*,application/pdf" class="hidden">
+              <p class="text-xs font-medium text-[#141923]">Drop bill photo here, or click to upload</p>
+              <p class="text-[11px] text-[#7D8696] mt-0.5">Supports handwritten slips, JPG, PNG, WEBP, PDF</p>
+            </div>
+
+            <div id="bill-upload-preview-wrap" class="hidden space-y-1.5 pt-1">
+              <div class="flex items-center justify-between text-[11px] text-[#525B6C]">
+                <span id="bill-upload-filename" class="truncate font-medium text-[#141923]"></span>
+                <button type="button" id="btn-rescan-uploaded" class="text-link text-[11px] shrink-0 ml-2">Re-scan</button>
+              </div>
+              <img id="bill-upload-preview-img" alt="Uploaded bill preview" class="w-full max-h-48 object-contain border border-[#D8D3C7] bg-[#F7F5F0]">
+            </div>
+
+            <!-- Handwriting Vision Key (optional if not set in server env) -->
+            <details id="ocr-key-details" class="pt-2 border-t border-[#ECE9E1] text-xs">
+              <summary class="cursor-pointer text-[#525B6C] hover:text-[#141923] font-medium select-none">
+                Handwriting Vision AI settings (Gemini)
+              </summary>
+              <div class="mt-2 space-y-2">
+                <p id="ocr-key-help" class="text-[11px] text-[#7D8696]">
+                  Optional: paste a Gemini API key for high-accuracy reading of messy human handwriting. Stored only in your browser.
+                </p>
+                <div class="flex gap-1.5">
+                  <input type="password" id="gemini-key-input" placeholder="AIza..." class="flex-1 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] focus:outline-none focus:border-[#141923]">
+                  <button type="button" id="btn-save-gemini-key" class="btn-secondary text-xs py-1 px-2.5">Save</button>
+                </div>
+              </div>
+            </details>
+
+            <!-- Paste / Type Handwritten Lines -->
+            <details class="pt-2 border-t border-[#ECE9E1] text-xs">
+              <summary class="cursor-pointer text-[#525B6C] hover:text-[#141923] font-medium select-none">
+                Or type / paste handwritten bill lines
+              </summary>
+              <div class="mt-2 space-y-2">
+                <textarea id="bill-raw-text" rows="4" placeholder="e.g.&#10;Urad Dal 10 kg 1120&#10;Amul Milk 20L @ 54&#10;Sugar 5kg 210" class="w-full bg-white border border-[#D8D3C7] p-2 text-xs text-[#141923] focus:outline-none focus:border-[#141923]"></textarea>
+                <button type="button" id="btn-parse-raw-text" class="btn-secondary w-full text-xs py-1.5">
+                  Parse lines into bill
+                </button>
+              </div>
+            </details>
 
             <div class="pt-2 border-t border-[#ECE9E1] space-y-2">
               <span class="block text-xs font-medium text-[#525B6C]">Or test with pilot wholesale receipts:</span>
@@ -234,13 +279,18 @@
           </div>
         </div>
 
-        <!-- Right: Verification Card (8 cols) -->
+        <!-- Right: Verification & Manual Editor Card (8 cols) -->
         <div class="lg:col-span-8">
-          <div id="ocr-review-container" class="ledger-panel p-4 min-h-[320px]">
+          <div id="ocr-review-container" class="ledger-panel p-4 min-h-[360px]">
             
-            <div id="ocr-empty-state" class="py-12 text-center text-[#7D8696] space-y-1 text-xs">
+            <div id="ocr-empty-state" class="py-12 text-center text-[#7D8696] space-y-2 text-xs">
               <p class="font-medium text-[#141923]">No bill selected</p>
-              <p>Upload an invoice photo or click one of the Pune wholesale receipts on the left.</p>
+              <p>Upload a printed or handwritten bill photo, click a pilot receipt, or enter items manually.</p>
+              <div class="pt-2">
+                <button type="button" onclick="startManualBill()" class="btn-secondary text-xs">
+                  + Start manual bill entry
+                </button>
+              </div>
             </div>
 
             <div id="ocr-active-card" class="hidden space-y-4">
@@ -379,7 +429,74 @@
         
         <!-- Inventory Table (7 cols) -->
         <div class="lg:col-span-7 ledger-panel p-4 space-y-3">
-          <h3 class="text-xs font-semibold text-[#141923]">On-hand ingredients & retail items</h3>
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-[#141923]">On-hand ingredients & retail items</h3>
+            <button type="button" id="btn-toggle-manual-stock" class="btn-secondary text-xs py-1 px-2.5">
+              + Add item manually
+            </button>
+          </div>
+
+          <form id="manual-stock-form" class="hidden bg-[#F7F5F0] border border-[#D8D3C7] p-3 space-y-2.5 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-[#141923]">Add stock item manually</span>
+              <button type="button" id="btn-cancel-manual-stock" class="text-link text-[11px]">Close</button>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div>
+                <label for="manual-item-name" class="block text-[11px] text-[#525B6C] mb-0.5">Item name *</label>
+                <input type="text" id="manual-item-name" required placeholder="e.g. Besan Flour" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+              </div>
+              <div>
+                <label for="manual-item-category" class="block text-[11px] text-[#525B6C] mb-0.5">Category</label>
+                <input type="text" id="manual-item-category" placeholder="Grains & Pulses" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+              </div>
+              <div>
+                <label for="manual-item-stock" class="block text-[11px] text-[#525B6C] mb-0.5">Opening stock *</label>
+                <input type="number" id="manual-item-stock" step="0.01" min="0" required placeholder="10" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+              </div>
+              <div>
+                <label for="manual-item-unit" class="block text-[11px] text-[#525B6C] mb-0.5">Unit *</label>
+                <select id="manual-item-unit" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+                  <option value="kg">kg</option>
+                  <option value="litre">litre</option>
+                  <option value="pcs">pcs</option>
+                  <option value="pack">pack</option>
+                  <option value="bottle">bottle</option>
+                </select>
+              </div>
+              <div>
+                <label for="manual-item-cost" class="block text-[11px] text-[#525B6C] mb-0.5">Purchase rate (₹ / unit) *</label>
+                <input type="number" id="manual-item-cost" step="0.01" min="0" required placeholder="85" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+              </div>
+              <div>
+                <label for="manual-item-min" class="block text-[11px] text-[#525B6C] mb-0.5">Low stock alert below</label>
+                <input type="number" id="manual-item-min" step="0.01" min="0" placeholder="2" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+              </div>
+              <div>
+                <label for="manual-item-type" class="block text-[11px] text-[#525B6C] mb-0.5">Item type</label>
+                <select id="manual-item-type" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+                  <option value="raw_material">Raw ingredient</option>
+                  <option value="retail_sku">Direct retail SKU</option>
+                </select>
+              </div>
+              <div>
+                <label for="manual-item-supplier" class="block text-[11px] text-[#525B6C] mb-0.5">Supplier</label>
+                <input type="text" id="manual-item-supplier" placeholder="Local mandi / wholesaler" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#ECE9E1]">
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-[#525B6C] cursor-pointer">
+                <input type="checkbox" id="manual-item-add-pos">
+                <span>Also add to Counter POS menu</span>
+              </label>
+              <div id="manual-item-sell-wrap" class="hidden flex items-center gap-1.5">
+                <label for="manual-item-sell-price" class="text-[11px] text-[#525B6C]">Selling ₹:</label>
+                <input type="number" id="manual-item-sell-price" step="0.5" min="1" placeholder="20" class="w-20 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] tabular">
+              </div>
+              <button type="submit" class="btn-primary text-xs py-1.5 px-3 ml-auto">Save stock item</button>
+            </div>
+          </form>
+
           <div class="overflow-x-auto">
             <table class="ledger-table">
               <thead>
