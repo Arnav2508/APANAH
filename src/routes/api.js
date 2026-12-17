@@ -138,6 +138,22 @@ router.get('/bills/ocr-status', (req, res) => {
   });
 });
 
+router.post('/bills/discover-models', async (req, res) => {
+  try {
+    const apiKey = (req.headers['x-gemini-key'] || req.body?.apiKey || process.env.GEMINI_API_KEY || '').trim();
+    if (!apiKey) {
+      return res.json({ success: true, data: ocrService.getCandidateModels() });
+    }
+    const discovered = await ocrService.discoverAvailableModels(apiKey);
+    res.json({
+      success: true,
+      data: discovered.length > 0 ? discovered : ocrService.getCandidateModels()
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.post('/bills/upload', (req, res) => {
   upload.single('billImage')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -148,8 +164,9 @@ router.post('/bills/upload', (req, res) => {
         return res.status(400).json({ success: false, error: "No bill image uploaded." });
       }
       const apiKey = req.headers['x-gemini-key'] || req.body?.apiKey || null;
+      const model = req.headers['x-gemini-model'] || req.body?.model || 'auto';
       const ocrText = req.body?.ocrText || '';
-      const parsedInvoice = await ocrService.parseInvoiceImage(req.file, { apiKey, ocrText });
+      const parsedInvoice = await ocrService.parseInvoiceImage(req.file, { apiKey, ocrText, model });
       res.json({
         success: true,
         message: "Supplier bill parsed.",

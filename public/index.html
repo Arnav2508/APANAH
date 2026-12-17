@@ -220,15 +220,25 @@
             <!-- Handwriting Vision Key (optional if not set in server env) -->
             <details id="ocr-key-details" class="pt-2 border-t border-[#ECE9E1] text-xs">
               <summary class="cursor-pointer text-[#525B6C] hover:text-[#141923] font-medium select-none">
-                Handwriting Vision AI settings (Gemini)
+                Handwriting Vision AI settings (Gemini Pro / 4)
               </summary>
               <div class="mt-2 space-y-2">
                 <p id="ocr-key-help" class="text-[11px] text-[#7D8696]">
-                  Optional: paste a Gemini API key for high-accuracy reading of messy human handwriting. Stored only in your browser.
+                  Paste your Gemini API key (Google AI Studio / Pro account) to use the highest Pro &amp; Gemini 4 vision models for cursive handwriting. Stored only in your browser.
                 </p>
                 <div class="flex gap-1.5">
                   <input type="password" id="gemini-key-input" placeholder="AIza..." class="flex-1 bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923] focus:outline-none focus:border-[#141923]">
                   <button type="button" id="btn-save-gemini-key" class="btn-secondary text-xs py-1 px-2.5">Save</button>
+                </div>
+                <div>
+                  <label for="gemini-model-select" class="block text-[11px] text-[#525B6C] mb-0.5">Vision model</label>
+                  <select id="gemini-model-select" class="w-full bg-white border border-[#D8D3C7] px-2 py-1 text-xs text-[#141923]">
+                    <option value="auto">Auto (Highest Pro / Gemini 4 on key)</option>
+                    <option value="gemini-4-carbon">gemini-4-carbon</option>
+                    <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview</option>
+                    <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                    <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+                  </select>
                 </div>
               </div>
             </details>

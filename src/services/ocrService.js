@@ -96,23 +96,77 @@ class OCRService {
     };
   }
 
-  getCandidateModels() {
-    if (process.env.GEMINI_MODEL) {
-      return [process.env.GEMINI_MODEL];
+  getCandidateModels(preferredModel = null) {
+    const defaults = [
+      'gemini-4-carbon',
+      'gemini-3.1-pro-preview',
+      'gemini-3.8-flash',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+      'gemini-2.0-flash'
+    ];
+    const ordered = [];
+    if (preferredModel && preferredModel !== 'auto') {
+      ordered.push(preferredModel);
     }
-    return ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'];
+    if (process.env.GEMINI_MODEL) {
+      ordered.push(process.env.GEMINI_MODEL);
+    }
+    ordered.push(...defaults);
+    return [...new Set(ordered)];
+  }
+
+  scoreGeminiModel(id) {
+    const lower = id.toLowerCase();
+    let score = 0;
+    const verMatch = lower.match(/gemini-(\d+(?:\.\d+)?)/);
+    if (verMatch) score += parseFloat(verMatch[1]) * 100;
+    if (lower.includes('ultra') || lower.includes('hydrogen')) score += 45;
+    if (lower.includes('carbon') || lower.includes('pro')) score += 35;
+    else if (lower.includes('flash') && !lower.includes('lite')) score += 15;
+    else if (lower.includes('lite')) score += 5;
+    if (lower.includes('thinking')) score += 10;
+    if (lower.includes('preview') || lower.includes('exp')) score -= 2;
+    return score;
+  }
+
+  async discoverAvailableModels(apiKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3500);
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timer);
+      if (!res.ok) return [];
+      const data = await res.json();
+      const excluded = /(tts|embedding|imagen|veo|genie|aqa|robotics|audio|live|computer-use)/i;
+      return (data.models || [])
+        .filter(m =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes('generateContent') &&
+          /gemini/i.test(m.name || '') &&
+          !excluded.test(m.name || '')
+        )
+        .map(m => String(m.name).replace(/^models\//, ''))
+        .sort((a, b) => this.scoreGeminiModel(b) - this.scoreGeminiModel(a));
+    } catch (e) {
+      return [];
+    }
   }
 
   /**
    * Parse an uploaded supplier invoice/receipt image (printed or handwritten)
    * @param {Object} file - Multer uploaded file object (memory or disk) or sample identifier
-   * @param {Object} options - Optional { apiKey, ocrText }
+   * @param {Object} options - Optional { apiKey, ocrText, model }
    * @returns {Object} Structured invoice entity
    */
   async parseInvoiceImage(file, options = {}) {
     const filename = file ? (file.originalname || file.filename || '') : 'bill.jpg';
     const effectiveKey = (options.apiKey && String(options.apiKey).trim()) || this.apiKey;
-    console.log(`[OCRService] Ingesting supplier invoice: ${filename} (visionKey=${Boolean(effectiveKey)})`);
+    const preferredModel = options.model && String(options.model).trim() ? String(options.model).trim() : 'auto';
+    console.log(`[OCRService] Ingesting supplier invoice: ${filename} (visionKey=${Boolean(effectiveKey)}, model=${preferredModel})`);
 
     let geminiError = null;
 
@@ -120,15 +174,16 @@ class OCRService {
     const hasBytes = file && (file.buffer || file.path);
     if (effectiveKey && hasBytes) {
       try {
-        const liveResult = await this.callGeminiVision(file, effectiveKey);
+        const liveResult = await this.callGeminiVision(file, effectiveKey, preferredModel);
         if (liveResult && Array.isArray(liveResult.items) && liveResult.items.length > 0) {
           const normalized = this.normalizeAndMatchWithInventory(liveResult);
           normalized.extractionMode = 'gemini_vision';
+          normalized.modelUsed = liveResult._modelUsed || preferredModel;
           normalized.isHandwritten = Boolean(liveResult.isHandwritten);
           normalized.rawTranscription = liveResult.rawTranscription || '';
           normalized.extractionNote = liveResult.isHandwritten
-            ? 'Handwritten bill deciphered via Gemini Multimodal Vision AI.'
-            : 'Invoice extracted via Gemini Multimodal Vision AI.';
+            ? `Handwritten bill deciphered via ${normalized.modelUsed}.`
+            : `Invoice extracted via ${normalized.modelUsed}.`;
           return normalized;
         }
       } catch (err) {
@@ -166,7 +221,7 @@ class OCRService {
   /**
    * Calls Gemini Multimodal Vision API with a handwriting-aware prompt and JSON schema
    */
-  async callGeminiVision(file, apiKey) {
+  async callGeminiVision(file, apiKey, preferredModel = 'auto') {
     const buffer = file.buffer ? file.buffer : fs.readFileSync(file.path);
     const base64Data = buffer.toString('base64');
     const mimeType = file.mimetype || 'image/jpeg';
@@ -220,8 +275,16 @@ Return strictly valid JSON with this exact structure:
       }
     };
 
+    let modelsToTry = this.getCandidateModels(preferredModel);
+    if (!preferredModel || preferredModel === 'auto') {
+      const discovered = await this.discoverAvailableModels(apiKey);
+      if (discovered.length > 0) {
+        modelsToTry = [...new Set([...discovered, ...modelsToTry])];
+      }
+    }
+
     let lastError = null;
-    for (const model of this.getCandidateModels()) {
+    for (const model of modelsToTry) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
       const response = await fetch(url, {
         method: 'POST',
@@ -243,7 +306,9 @@ Return strictly valid JSON with this exact structure:
       }
 
       const cleaned = text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      return JSON.parse(cleaned);
+      const parsed = JSON.parse(cleaned);
+      parsed._modelUsed = model;
+      return parsed;
     }
 
     throw lastError || new Error('All Gemini Vision models failed');

@@ -17,6 +17,7 @@ const state = {
   uploadedBillPreviewUrl: null,
   ocrStatus: { geminiConfigured: false },
   geminiApiKey: (typeof localStorage !== 'undefined' && localStorage.getItem('apanah_gemini_key')) || '',
+  geminiModel: (typeof localStorage !== 'undefined' && localStorage.getItem('apanah_gemini_model')) || 'auto',
   listenersBound: false
 };
 
@@ -594,6 +595,9 @@ async function handleBillUpload(file) {
     if (state.geminiApiKey) {
       headers['x-gemini-key'] = state.geminiApiKey;
     }
+    if (state.geminiModel && state.geminiModel !== 'auto') {
+      headers['x-gemini-model'] = state.geminiModel;
+    }
 
     const res = await fetch('/api/bills/upload', {
       method: 'POST',
@@ -819,7 +823,7 @@ function renderExtractedBill(bill) {
   `;
 
   const modeBadge = bill.extractionMode === 'gemini_vision'
-    ? `<span class="text-[11px] px-2 py-0.5 border border-[#185E39] text-[#185E39] bg-[#EEF7F2]">${bill.isHandwritten ? 'Gemini Vision · Handwritten' : 'Gemini Vision AI'}</span>`
+    ? `<span class="text-[11px] px-2 py-0.5 border border-[#185E39] text-[#185E39] bg-[#EEF7F2]">${bill.isHandwritten ? 'Handwritten' : 'Vision AI'} · ${escapeHtml(bill.modelUsed || 'Gemini')}</span>`
     : bill.extractionMode === 'local_ocr'
     ? `<span class="text-[11px] px-2 py-0.5 border border-[#D8D3C7] text-[#525B6C] bg-[#F7F5F0]">Local OCR</span>`
     : bill.extractionMode === 'manual'
@@ -1387,7 +1391,40 @@ function setupEventListeners() {
     handleParseRawText();
   });
 
-  document.getElementById('btn-save-gemini-key')?.addEventListener('click', () => {
+  const modelSelect = document.getElementById('gemini-model-select');
+  if (modelSelect) {
+    modelSelect.value = state.geminiModel || 'auto';
+    modelSelect.addEventListener('change', () => {
+      state.geminiModel = modelSelect.value || 'auto';
+      try {
+        localStorage.setItem('apanah_gemini_model', state.geminiModel);
+      } catch (e) {}
+      showToast(`Vision model set to ${state.geminiModel}`, 'success');
+    });
+  }
+
+  async function refreshDiscoveredModels(apiKey) {
+    if (!modelSelect) return;
+    try {
+      const res = await fetch('/api/bills/discover-models', {
+        method: 'POST',
+        headers: apiKey ? { 'x-gemini-key': apiKey } : {}
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.data) && data.data.length > 0) {
+        const current = state.geminiModel || 'auto';
+        modelSelect.innerHTML = `<option value="auto">Auto (Highest: ${escapeHtml(data.data[0])})</option>` +
+          data.data.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+        modelSelect.value = data.data.includes(current) ? current : 'auto';
+      }
+    } catch (e) {}
+  }
+
+  if (state.geminiApiKey) {
+    refreshDiscoveredModels(state.geminiApiKey);
+  }
+
+  document.getElementById('btn-save-gemini-key')?.addEventListener('click', async () => {
     const keyInput = document.getElementById('gemini-key-input');
     const val = keyInput ? keyInput.value.trim() : '';
     state.geminiApiKey = val;
@@ -1396,7 +1433,12 @@ function setupEventListeners() {
       else localStorage.removeItem('apanah_gemini_key');
     } catch (e) {}
     updateOcrEngineBadge();
-    showToast(val ? 'Gemini Vision key saved in browser' : 'Gemini Vision key cleared', 'success');
+    if (val) {
+      await refreshDiscoveredModels(val);
+      showToast('Gemini Vision key saved & highest models loaded', 'success');
+    } else {
+      showToast('Gemini Vision key cleared', 'success');
+    }
   });
 
   // Manual Stock Item Form (View 4: Stock & Recipes)
